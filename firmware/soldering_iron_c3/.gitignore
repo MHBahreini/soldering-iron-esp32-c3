@@ -1,0 +1,21 @@
+# Arduino / ESP32 build & temp artifacts
+*.bin
+*.elf
+*.hex
+*.map
+*.o
+*.d
+build/
+.cache/
+
+# OS & editor artifacts
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local secrets / private logs
+secrets.h
+*.local
