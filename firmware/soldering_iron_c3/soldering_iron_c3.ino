@@ -1,56 +1,40 @@
 /*
  * ============================================================================
- * PROJECT : Gordak 936 DIY Soldering Station Controller
+ * PROJECT : Gordak 936 DIY Soldering Station Controller (Standard)
  * MCU     : ESP32-C3 (3.3V Logic)
  * PURPOSE : Closed-loop PID temperature controller with Time-Proportional
- *           AC heater switching, 2-stage stand logic (Active LOW / GND when
- *           iron is on stand: 30s standby at 150 C with blinking colon ->
- *           5m deep sleep with heater OFF & display OFF), 3-digit TM1637
- *           display, and numbered error codes.
+ *           AC heater switching, 2-stage APDS-9930 stand logic (30s standby
+ *           at 150 C with blinking colon -> 5m sleep with heater OFF &
+ *           display OFF), TM1637 display, and thermocouple fault protection.
  *
  * [PINOUT & HARDWARE MAP]
  * - GPIO0  (ADC)         : Temperature set potentiometer (0..3.3V -> 150..450 C)
- * - GPIO1  (INPUT_PULLUP): Stand / cradle sensor (LOW / GND when iron is on stand;
- *                           HIGH when iron is off stand)
- * - GPIO3  (OUTPUT)      : Heater command -> series resistor -> MOC3063 Pin 1
- *                          (with external pull-down resistor on optocoupler input
- *                           to prevent noise/floating false triggers; drives BT137)
- * - GPIO4  (INPUT_PULLUP): MAX6675 SO (SPI data out from thermocouple IC)
+ * - GPIO3  (OUTPUT)      : Heater command -> MOC3063 + BT137 AC stage
+ * - GPIO4  (INPUT_PULLUP): MAX6675 SO (SPI data out)
  * - GPIO5  (OUTPUT)      : MAX6675 CS (Chip Select, active LOW)
  * - GPIO6  (OUTPUT)      : MAX6675 SCK (SPI clock)
- * - GPIO7  (OUTPUT)      : TM1637 DIO (4-digit 7-segment display data)
- * - GPIO10 (OUTPUT)      : TM1637 CLK (4-digit 7-segment display clock)
+ * - GPIO7  (OUTPUT)      : TM1637 DIO
+ * - GPIO8  (I2C SDA)     : APDS-9930 (0x39) proximity sensor data
+ * - GPIO9  (I2C SCL)     : APDS-9930 (0x39) proximity sensor clock
+ * - GPIO10 (OUTPUT)      : TM1637 CLK
  *
  * [POWER, ISOLATION & SAFETY NOTES]
- * - Heater power stage : Galvanically isolated transformer (~28V AC open / ~23.5V AC under load)
- * - Soldering iron tip : Connected to protective Earth ground (Pin 3 on handle connector)
- * - Thermocouple K     : Verified polarity (Pin 5 = +, Pin 4 = -)
- * - Fault & sleep cut  : Any error code (ERR-01 / ERR-02) or 5-minute SLEEP mode
- *                        forces HEATER_PIN LOW (0V) so TRIAC is completely OFF.
+ * - Heater power stage : Galvanically isolated AC transformer (~28V open / ~23.5V load)
+ * - Soldering iron tip : Connected to protective Earth ground
+ * - Supply rail        : Verified on 550mA supply with decoupling capacitance
+ * - Fault & sleep cut  : Sensor fault, actualTemp >= 480 C, or SLEEP forces GPIO3 LOW
  *
  * [OPERATING MODES & TIMING]
- * - ACTIVE  : Iron off stand (GPIO1 == HIGH); tracks potentiometer setTemp (150..450 C)
- *             via PID (1000ms window). Display shows live tip temp (colon OFF).
- * - SETTING : Triggered for 3,000ms (3s) when potentiometer changes; shows 3-digit
- *             target setTemp with blinking center colon (300ms interval).
- * - STAND   : After 30,000ms (30s) on stand (GPIO1 == LOW), target becomes
- *             STAND_TEMP (150 C). Display shows live temp with blinking colon.
- * - SLEEP   : After 300,000ms (5m) total on stand (GPIO1 == LOW), heater is
- *             forced OFF (GPIO3 == LOW) and TM1637 display turns completely OFF.
- * - WAKE    : Removing iron from stand (GPIO1 == HIGH) or turning pot wakes the
- *             station immediately and restores previous setTemp.
- *
- * [COLON INDICATOR RULES]
- * - Blinking (300ms) : ONLY in SETTING mode (3s) and STAND mode (30s..5m).
- * - OFF / Inactive   : In normal ACTIVE mode (display is OFF in SLEEP mode).
- *
- * [ERROR CODES]
- * - ERR-01 (Display: E.01) : MAX6675 thermocouple fault / open circuit / SPI read error.
- * - ERR-02 (Display: E.02) : Over-temperature safety trip (actualTemp >= MAX_SAFE_TEMP 480 C).
+ * - ACTIVE  : Off stand; PID (1000ms window) tracks pot setTemp (150..450 C)
+ * - SETTING : 3,000ms window on pot change; shows setTemp with blinking colon (300ms)
+ * - STAND   : After 30,000ms on stand (hysteresis 550/300), target = 150 C
+ * - SLEEP   : After 300,000ms on stand, heater OFF and TM1637 cleared
+ * - WAKE    : Lifting iron or turning pot restores previous setTemp
  * ============================================================================
  */
 
 #include <TM1637Display.h>
+#include <Wire.h>
 
 // پایه‌های نمایشگر TM1637
 const int CLK_PIN = 10;
@@ -62,30 +46,39 @@ const int thermoSO  = 4;
 const int thermoCS  = 5;
 const int thermoCLK = 6;
 
-// پایه‌های ولوم، سنسور پایه و فرمان هیتر (MOC3063 + BT137)
+// باس I2C مستقل برای سنسور مجاورت APDS-9930 (آدرس 0x39)
+const int I2C_SDA_PIN = 8;
+const int I2C_SCL_PIN = 9;
+const uint8_t APDS_ADDR = 0x39;
+
+// پایه‌های ولوم و فرمان هیتر (MOC3063 + BT137)
 const int POT_PIN    = 0;
-const int STAND_PIN  = 1; // هنگام قرار گرفتن روی استند به GND وصل می‌شود (LOW = روی استند)
-const int HEATER_PIN = 3; // از طریق مقاومت سری به پایه 1 MOC3063 (همراه با پول‌داون روی ورودی اپتوکوپل)
+const int HEATER_PIN = 3;
 
-// محدوده دما و ایمنی (درجه سانتی‌گراد)
-const int MIN_SET_TEMP  = 150;
-const int MAX_SET_TEMP  = 450;
-const int STAND_TEMP    = 150; // دمای هدف در حالت ایستگاه (بعد از 30 ثانیه)
-const int MAX_SAFE_TEMP = 480;
+// آستانه‌های هیسترزیس استند
+const uint16_t PROX_ENTER_THRESHOLD = 550;
+const uint16_t PROX_EXIT_THRESHOLD  = 300;
 
-// زمان‌بندی‌ها (میلی‌ثانیه)
-const unsigned long STAND_DELAY_MS      = 30000;  // 30 ثانیه ماندن روی پایه -> ورود به ایستگاه
-const unsigned long SLEEP_DELAY_MS      = 300000; // 5 دقیقه ماندن روی پایه -> ورود به خواب کامل
-const unsigned long SETTING_DURATION_MS = 3000;   // 3 ثانیه نمایش دمای ستینگ هنگام تغییر ولوم
-const unsigned long BLINK_INTERVAL_MS   = 300;    // دوره چشمک زدن نقطه وسط در حالت ستینگ یا ایستگاه
-const unsigned long PID_WINDOW_MS       = 1000;   // پنجره Time-Proportional (1 ثانیه)
+// محدوده دما و ایمنی
+const int MIN_SET_TEMP   = 150;
+const int MAX_SET_TEMP   = 450;
+const int STAND_TEMP     = 150;
+const int MAX_SAFE_TEMP  = 480;
+const int MIN_VALID_TEMP = 5;
+
+// زمان‌بندی‌ها
+const unsigned long STAND_DELAY_MS      = 30000;
+const unsigned long SLEEP_DELAY_MS      = 300000;
+const unsigned long SETTING_DURATION_MS = 3000;
+const unsigned long BLINK_INTERVAL_MS   = 300;
+const unsigned long PID_WINDOW_MS       = 1000;
 
 // ضرایب PID
 float Kp = 18.0;
 float Ki = 0.8;
 float Kd = 3.5;
 
-// الگوی نمایش "Err"
+// الگوی Err روی سون‌سگمنت
 const uint8_t SEG_ERR[] = {
   SEG_A | SEG_D | SEG_E | SEG_F | SEG_G, // E
   SEG_E | SEG_G,                         // r
@@ -97,6 +90,8 @@ int setTemp = 250;
 int lastStableSetTemp = 250;
 bool hasInitPot = false;
 
+bool apdsReady = false;
+uint16_t lastProxRaw = 0;
 bool onStandPrev = false;
 unsigned long standSinceMs = 0;
 bool isStandMode = false;
@@ -110,7 +105,7 @@ unsigned long lastTempRead = 0;
 int currentTemp = 0;
 bool sensorError = false;
 
-// متغیرهای کنترل PID و پنجره زمانی
+// متغیرهای PID
 float integralTerm = 0.0;
 float lastError = 0.0;
 bool hasPrevError = false;
@@ -118,6 +113,58 @@ unsigned long lastPidCompute = 0;
 unsigned long windowStartTime = 0;
 unsigned long heaterOnTimeMs = 0;
 bool heaterOutputState = false;
+
+void setHeaterPin(bool active) {
+  heaterOutputState = active;
+  digitalWrite(HEATER_PIN, active ? HIGH : LOW);
+}
+
+void apdsWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(APDS_ADDR);
+  Wire.write(0x80 | reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool initApdsProximity() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(100000);
+
+  Wire.beginTransmission(APDS_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+
+  apdsWriteReg(0x00, 0x00);
+  apdsWriteReg(0x01, 0xFF);
+  apdsWriteReg(0x02, 0xFF);
+  apdsWriteReg(0x03, 0xFF);
+  apdsWriteReg(0x0E, 0x02);
+  apdsWriteReg(0x0F, 0x30);
+  apdsWriteReg(0x0D, 0x00);
+  apdsWriteReg(0x00, 0x05);
+  delay(20);
+  return true;
+}
+
+bool readApdsProximity(uint16_t &outProx) {
+  Wire.beginTransmission(APDS_ADDR);
+  Wire.write(0x80 | 0x18);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(APDS_ADDR, (uint8_t)4) != 4) return false;
+
+  uint8_t pdataL = Wire.read();
+  uint8_t pdataH = Wire.read();
+  Wire.read();
+  Wire.read();
+
+  outProx = ((uint16_t)(pdataH & 0x03) << 8) | pdataL;
+  return true;
+}
+
+bool updateStandStateFromProximity(bool prevStand, uint16_t prox) {
+  if (!prevStand && prox >= PROX_ENTER_THRESHOLD) return true;
+  if (prevStand && prox <= PROX_EXIT_THRESHOLD) return false;
+  return prevStand;
+}
 
 int readSmoothPotRaw() {
   long sum = 0;
@@ -149,18 +196,21 @@ int readMax6675Temp(bool &isError) {
   }
   digitalWrite(thermoCS, HIGH);
 
-  if (v & 0x4) {
+  if ((v & 0x4) || (v == 0x0000)) {
     isError = true;
     return -999;
   }
-  isError = false;
-  v >>= 3;
-  return (int)((v * 0.25) + 0.5);
-}
 
-void setHeaterPin(bool active) {
-  heaterOutputState = active;
-  digitalWrite(HEATER_PIN, active ? HIGH : LOW);
+  v >>= 3;
+  int tempC = (int)((v * 0.25) + 0.5);
+
+  if (tempC <= MIN_VALID_TEMP) {
+    isError = true;
+    return -999;
+  }
+
+  isError = false;
+  return tempC;
 }
 
 void wakeFromStandOrSleep(unsigned long now) {
@@ -228,20 +278,19 @@ void applyTimeProportionalOutput(unsigned long now) {
 void showThreeDigitsWithColon(int value, bool withColon) {
   value = constrain(value, 0, 999);
 
-  int d1 = (value / 100) % 10; // صدگان
-  int d2 = (value / 10) % 10;  // دهگان
-  int d3 = value % 10;         // یکان
+  int d1 = (value / 100) % 10;
+  int d2 = (value / 10) % 10;
+  int d3 = value % 10;
 
   uint8_t segs[4];
-  segs[0] = 0x00;                     // خانه اول خاموش تا نمایش 3 رقمی بماند
-  segs[1] = display.encodeDigit(d1);  // صدگان
-  segs[2] = display.encodeDigit(d2);  // دهگان
-  segs[3] = display.encodeDigit(d3);  // یکان
+  segs[0] = 0x00;
+  segs[1] = display.encodeDigit(d1);
+  segs[2] = display.encodeDigit(d2);
+  segs[3] = display.encodeDigit(d3);
 
   if (withColon) {
-    segs[1] |= 0x80; // فعال‌سازی نقطه‌های وسط روی خانه دوم
+    segs[1] |= 0x80;
   }
-
   display.setSegments(segs);
 }
 
@@ -261,37 +310,53 @@ void setup() {
   pinMode(thermoSO, INPUT_PULLUP);
   digitalWrite(thermoCS, HIGH);
 
-  pinMode(STAND_PIN, INPUT_PULLUP);
-
   display.setBrightness(0x0a);
   display.clear();
+
+  apdsReady = initApdsProximity();
+  if (apdsReady) {
+    uint16_t initProx = 0;
+    if (readApdsProximity(initProx)) {
+      lastProxRaw = initProx;
+      onStandPrev = (initProx >= PROX_ENTER_THRESHOLD);
+    }
+  } else {
+    Serial.println("WARN: APDS (0x39) not detected on I2C bus.");
+  }
 
   int initialTemp = readPotTemperature();
   setTemp = initialTemp;
   lastStableSetTemp = initialTemp;
   hasInitPot = true;
 
-  onStandPrev = (digitalRead(STAND_PIN) == LOW);
-  if (onStandPrev) {
-    standSinceMs = millis();
-  }
-
   unsigned long startNow = millis();
+  if (onStandPrev) standSinceMs = startNow;
   windowStartTime = startNow;
   lastPidCompute = startNow;
+
+  bool dummyErr = false;
+  readMax6675Temp(dummyErr);
+  delay(50);
+
   currentTemp = readMax6675Temp(sensorError);
-  lastTempRead = startNow;
+  lastTempRead = millis();
 }
 
 void loop() {
   unsigned long now = millis();
 
-  // 1. خواندن دمای ترموکوپل، وضعیت پایه (LOW = روی استند) و محاسبه PID هر 250ms
   if (now - lastTempRead >= 250) {
     lastTempRead = now;
     currentTemp = readMax6675Temp(sensorError);
 
-    bool onStandNow = (digitalRead(STAND_PIN) == LOW);
+    uint16_t proxNow = lastProxRaw;
+    if (apdsReady && readApdsProximity(proxNow)) {
+      lastProxRaw = proxNow;
+    } else if (!apdsReady) {
+      apdsReady = initApdsProximity();
+    }
+
+    bool onStandNow = updateStandStateFromProximity(onStandPrev, lastProxRaw);
     if (onStandNow && !onStandPrev) {
       standSinceMs = now;
       isStandMode = false;
@@ -323,7 +388,6 @@ void loop() {
     computePid(effectiveTarget, currentTemp, now);
   }
 
-  // 2. بررسی تغییر ولوم تنظیم دما (در صورت چرخش از حالت ایستگاه یا خواب خارج می‌شود)
   int newPotTemp = readPotTemperature();
   if (hasInitPot && abs(newPotTemp - lastStableSetTemp) >= 5) {
     setTemp = newPotTemp;
@@ -336,10 +400,8 @@ void loop() {
     }
   }
 
-  // 3. اعمال خروجی Time-Proportional روی GPIO3 (در حالت خواب کاملاً خاموش است)
   applyTimeProportionalOutput(now);
 
-  // 4. چشمک زدن نقطه وسط برای حالت ستینگ یا ایستگاه
   if ((now < settingEndTime) || (isStandMode && !isSleeping)) {
     if (now - lastBlinkToggle >= BLINK_INTERVAL_MS) {
       lastBlinkToggle = now;
@@ -347,8 +409,7 @@ void loop() {
     }
   }
 
-  // 5. به‌روزرسانی نمایشگر
-  if (sensorError) {
+  if (sensorError || currentTemp >= MAX_SAFE_TEMP) {
     display.setSegments(SEG_ERR);
   } else if (now < settingEndTime) {
     showThreeDigitsWithColon(setTemp, blinkState);
@@ -360,24 +421,22 @@ void loop() {
     showNormalNumber(currentTemp);
   }
 
-  // 6. لاگ سریال
   static unsigned long lastPrint = 0;
   if (now - lastPrint >= 500) {
     lastPrint = now;
     int targetNow = isStandMode ? STAND_TEMP : setTemp;
-    Serial.print("Tip: ");
-    if (sensorError) Serial.print("ERR");
-    else Serial.print(currentTemp);
-    Serial.print(" C | Target: ");
-    Serial.print(targetNow);
-    Serial.print(" C | HeaterOn: ");
-    Serial.print(heaterOnTimeMs);
-    Serial.print("ms | Out: ");
-    Serial.print(heaterOutputState ? "ON" : "OFF");
-    Serial.print(" | State: ");
-    if (now < settingEndTime) Serial.println("SETTING");
-    else if (isSleeping) Serial.println("SLEEP");
-    else if (isStandMode) Serial.println("STAND");
-    else Serial.println("ACTIVE");
+    String line = "Tip: ";
+    line += (sensorError || currentTemp >= MAX_SAFE_TEMP) ? "ERR" : String(currentTemp);
+    line += " C | Target: " + String(targetNow);
+    line += " C | Prox: " + String(lastProxRaw);
+    line += " | Stand: " + String(onStandPrev ? "YES" : "NO");
+    line += " | HeaterOn: " + String(heaterOnTimeMs) + "ms";
+    line += " | Out: " + String(heaterOutputState ? "ON" : "OFF");
+    line += " | State: ";
+    if (now < settingEndTime) line += "SETTING";
+    else if (isSleeping) line += "SLEEP";
+    else if (isStandMode) line += "STAND";
+    else line += "ACTIVE";
+    Serial.println(line);
   }
 }
