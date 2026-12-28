@@ -1,39 +1,13 @@
 /*
  * ============================================================================
- * PROJECT : Gordak 936 DIY Soldering Station Controller (OTA + UDP Telemetry)
+ * PROJECT : Gordak 936 DIY Soldering Station Controller
  * MCU     : ESP32-C3 (3.3V Logic)
- * PURPOSE : Closed-loop PID temperature controller with Time-Proportional
- *           AC heater switching, 2-stage APDS-9930 stand logic (30s standby
- *           at 150 C with blinking colon -> 5m sleep with heater OFF &
- *           display OFF), TM1637 display, thermocouple fault protection,
- *           boot-window OTA unlock gesture, and Serial/UDP diagnostics.
- *
- * [PINOUT & HARDWARE MAP]
- * - GPIO0  (ADC)         : Temperature set potentiometer (0..3.3V -> 150..450 C)
- * - GPIO3  (OUTPUT)      : Heater command -> MOC3063 + BT137 AC stage
- * - GPIO4  (INPUT_PULLUP): MAX6675 SO (SPI data out from thermocouple IC)
- * - GPIO5  (OUTPUT)      : MAX6675 CS (Chip Select, active LOW)
- * - GPIO6  (OUTPUT)      : MAX6675 SCK (SPI clock)
- * - GPIO7  (OUTPUT)      : TM1637 DIO (4-digit 7-segment display data)
- * - GPIO8  (I2C SDA)     : APDS-9930 (0x39) proximity sensor data
- * - GPIO9  (I2C SCL)     : APDS-9930 (0x39) proximity sensor clock
- * - GPIO10 (OUTPUT)      : TM1637 CLK (4-digit 7-segment display clock)
- *
- * [POWER, ISOLATION & SAFETY NOTES]
- * - Heater power stage : Galvanically isolated AC transformer (~28V open / ~23.5V load)
- * - Soldering iron tip : Connected to protective Earth ground
- * - Supply rail        : Verified on 550mA supply with decoupling capacitance
- *                        and low-power Wi-Fi TX (WIFI_POWER_8_5dBm)
- * - Fault & OTA lock   : Sensor fault, actualTemp >= 480 C, SLEEP, or active
- *                        OTA/upload forces GPIO3 LOW (heater OFF).
- *
- * [OPERATING MODES & TIMING]
- * - ACTIVE  : Off stand; PID (1000ms window) tracks pot setTemp (150..450 C)
- * - SETTING : 3,000ms window on pot change; shows setTemp with blinking colon (300ms)
- * - STAND   : After 30,000ms on stand (hysteresis 550/300), target = 150 C
- * - SLEEP   : After 300,000ms on stand, heater OFF and TM1637 cleared
- * - WAKE    : Lifting iron or turning pot restores previous setTemp
- * - OTA     : 3x APDS gesture within 10s of boot -> STA Wi-Fi + "oTA" + UDP 4210
+ * FEATURES:
+ *   - Closed-loop PID + Time-Proportional AC heater control (GPIO3)
+ *   - APDS-9930/9900 (0x39) proximity stand logic with 550/300 hysteresis
+ *   - MAX6675 fault & zero/low-temp protection + "Err" display
+ *   - Boot-window (10s) 3x APDS gesture -> Hotspot STA Wi-Fi + "oTA" + UDP + OTA
+ *   - Persistent RTC reset reason + boot counter (Serial + UDP + normal Tip log)
  * ============================================================================
  */
 
@@ -78,7 +52,7 @@ const uint8_t OTA_GESTURE_TARGET = 3;
 const uint16_t GESTURE_HIGH_TH = 650;
 const uint16_t GESTURE_LOW_TH  = 300;
 
-// تنظیمات هات‌اسپات موبایل (STA) و لاگ UDP (مقادیر نمونه برای GitHub)
+// تنظیمات هات‌اسپات موبایل (STA) و لاگ UDP
 const char* HOTSPOT_SSID = "YOUR_HOTSPOT_SSID";
 const char* HOTSPOT_PASS = "YOUR_HOTSPOT_PASS";
 WiFiUDP udpLog;
