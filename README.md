@@ -26,4 +26,19 @@ A compact soldering station controller built around the **ESP32-C3**, supporting
 2. **Wireless Updates (OTA):** Added STA hotspot `ArduinoOTA` support with heater safety lock.
 3. **Serial & UDP Logging:** Added timestamped UDP telemetry on port `4210`.
 4. **Power & Reset Verification:** Added supply decoupling capacitance and confirmed clean `SW_REBOOT_OTA` recovery back to normal PID operation.
+# ESP32-C3 Soldering Station Controller
+
+Controller firmware for an ESP32-C3 soldering station featuring PID temperature control, MAX6675 thermocouple sensing, TM1637 display output, APDS-9930 stand detection, and MOC3063/BT137 AC switching.
+
+## Repository Structure
+
+```text
+.
+├── README.md
+└── firmware/
+    ├── .gitignore
+    ├── soldering_iron_c3/
+    │   └── soldering_iron_c3.ino
+    └── soldering_iron_c3_ota/
+        └── soldering_iron_c3_ota.ino
 
