@@ -12,7 +12,7 @@ A compact soldering station controller built around the **ESP32-C3**, supporting
 - **MCU:** ESP32-C3 (3.3V logic)
 - **Sensor & Display:** MAX6675, APDS-9930 (`0x39`), TM1637
 - **Power Stage:** MOC3063 + BT137 AC control
-- **Supply Verification:** Verified on a 550mA supply after adding decoupling capacitance on the power rail and using `WIFI_POWER_8_5dBm` during OTA.
+- **Supply Verification:** Verified on a 550mA supply after adding decoupling capacitance 1000uf 16V on the power rail and using `WIFI_POWER_8_5dBm` during OTA.
 
 ## Repository Layout
 - `firmware/soldering_iron_c3/` — Standard sketch
